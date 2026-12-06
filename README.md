@@ -1,7 +1,7 @@
 # spotify-01
 
 Owner: Drop-in Maintainers
-Version: 1.0.0-rc.14
+Version: 1.0.0-rc.15
 Status: active
 Last updated: 2026-12-06
 
@@ -60,6 +60,7 @@ See `docs/troubleshooting.md`.
 
 ## Changelog
 
+- **1.0.0-rc.15** — On a read-only install (rpm/deb, an all-users Windows install) the Spotify login is remembered again: a relative `token_store` goes to the per-user state folder (`~/.local/state/unicorn-viz/runtime/` on Linux), still owner-only (tools audit A-P2-13). A writable install and an absolute `token_store` are unchanged. The token file is now written atomically and is owner-only from its first byte (it was written in place and restricted afterwards).
 - **1.0.0-rc.14** — Login no longer fails with `auth_path_mismatch` when the browser asks the callback server for something else first (for example `/favicon.ico`): only the configured callback path completes the login, anything else gets a 404 (audit 2026-11-27, rest of P2-3).
 - **1.0.0-rc.13** — A revoked login no longer fails every poll forever: one refresh is tried, then Auth shows **NEEDS AUTH** and polling stops until you log in again.  A busy callback port now ends login at once with "callback port N … is already in use" instead of dying silently.  Web-only mode (no `playerctl`, e.g. Windows) now fills title, artist (joined with ", "), album, play state and progress from the Web API poll, so the HUD, banner and lyrics get the track; ads and empty playback show no title.
 - **1.0.0-rc.12** — The **Web API client ID** row moves to the config editor's new **System** tab (off Performance).

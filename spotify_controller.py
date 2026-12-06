@@ -6,7 +6,7 @@ playlist-awareness.
 """
 from __future__ import annotations
 
-__version__ = '1.0.0-rc.14'
+__version__ = '1.0.0-rc.15'
 
 import base64
 import hashlib
@@ -829,7 +829,20 @@ class SpotifyController:
         path = Path(raw)
         if path.is_absolute():
             return path
-        return Path(__file__).resolve().parents[2] / path
+        preferred = Path(__file__).resolve().parents[2] / path
+        # Read-only install prefix (tools audit A-P2-13): core's
+        # resolve_writable_path (beta.209) moves a relative token store under
+        # the per-user state folder.  Byte-for-byte today's path whenever it
+        # can be written, on a root core does not know, or on an older core.
+        try:
+            from unicornviz.paths import resolve_path, resolve_writable_path  # noqa: PLC0415
+        except ImportError:
+            return preferred
+        core_preferred = resolve_path(path)
+        if os.path.realpath(core_preferred) != os.path.realpath(preferred):
+            return preferred
+        chosen = resolve_writable_path(path)
+        return preferred if chosen == core_preferred else chosen
 
     def _load_token_store(self) -> None:
         try:
@@ -851,15 +864,34 @@ class SpotifyController:
         self._auth_status = 'ready' if self._auth_ready else 'needs_auth'
 
     def _save_token_store(self) -> None:
+        """Write the token file atomically and owner-only from its first byte.
+
+        The refresh token is a long-lived credential.  It is written beside
+        the target with mode 0600 at creation (never briefly at the umask's
+        mode), flushed, then renamed over the old file, so a crash mid-write
+        cannot truncate the stored login.
+        """
         self._token_store.parent.mkdir(parents=True, exist_ok=True)
-        with self._token_store.open('w', encoding='utf-8') as f:
-            json.dump(self._token, f, indent=2, sort_keys=True)
-        # The refresh token is a long-lived credential: owner-only on
-        # multiuser systems (best-effort no-op on Windows ACL filesystems).
+        tmp = self._token_store.with_name(self._token_store.name + '.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(self._token_store, 0o600)
-        except Exception:
-            pass
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(self._token, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            # An existing .tmp from an older run keeps its old mode: set it
+            # (best-effort no-op on Windows ACL filesystems).
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self._token_store)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _token_expired(self, skew_s: float = 30.0) -> bool:
         return time.time() >= (self._token_expires_at - skew_s)

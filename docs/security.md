@@ -2,7 +2,7 @@
 
 Owner: Studio Documentation
 Status: active
-Last updated: 2026-12-05
+Last updated: 2026-12-06
 
 ---
 
@@ -35,7 +35,7 @@ User presses Ctrl+Alt+S
 | Default path | `runtime/spotify-token.json` (relative to repo root) |
 | Configurable | `[spotify.web] token_store = /path/to/file` |
 | Absolute paths | Accepted as-is |
-| Relative paths | Resolved relative to the repo root (not CWD) |
+| Relative paths | Resolved relative to the repo root (not CWD); when that location cannot be written (an rpm/deb or all-users Windows install) under the per-user state folder instead (`~/.local/state/unicorn-viz/` on Linux), never copied from the old place |
 | File mode | Created by Python `open('w')` — inherits umask (typically `0o644`) |
 | Contents | `access_token`, `refresh_token`, `expires_at` (Unix epoch float) |
 | Gitignore | `runtime/` is gitignored; token file must never be committed |
