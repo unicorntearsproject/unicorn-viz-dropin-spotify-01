@@ -89,7 +89,12 @@ class _AuthCaptureServer(ThreadingHTTPServer):
 class SpotifyController:
     """Optional Spotify metadata subsystem.
 
-    Thread-safety: this controller is updated on the app's main thread only.
+    Thread-safety: the app calls it on the main thread, but it also runs
+    daemon workers: the playerctl poll and the Web API poll, which commit
+    their results under ``_state_lock``, and the login worker
+    (``begin_auth_async``).  The login worker (code exchange) and the Web API
+    poll (token refresh) write the auth status, the tokens and ``_last_error``
+    without a lock (audit 2026-11-27 P3-1, open).
     """
 
 
