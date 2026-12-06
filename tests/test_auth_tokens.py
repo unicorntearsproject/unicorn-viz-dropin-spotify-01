@@ -268,7 +268,11 @@ class TestBeginAuth:
         }
         with patch('sys.platform', 'linux'):
             controller = SpotifyController(mock_app, cfg)
-            with patch.object(controller, 'begin_auth', return_value=False):
+            # rc.13: begin_auth_async() pre-binds the callback port; stub it
+            # so this test never binds the real default port.
+            with patch.object(controller, 'begin_auth', return_value=False), \
+                    patch.object(controller, '_open_callback_server',
+                                 return_value=(MagicMock(), '/callback')):
                 result = controller.begin_auth_async(timeout_s=1.0)
                 assert 'started' in result.lower()  # nosec B101
                 assert controller._auth_thread is not None  # nosec B101

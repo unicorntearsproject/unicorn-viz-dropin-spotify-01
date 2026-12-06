@@ -2,7 +2,7 @@
 
 Owner: Studio Documentation
 Status: active
-Last updated: 2026-06-18
+Last updated: 2026-12-05
 
 ---
 
@@ -56,18 +56,28 @@ The controller does not currently call `chmod` itself — this is a known gap
 - Expiry checked with a 30-second skew (`_token_expired(skew_s=30.0)`).
 - `_refresh_access_token()` is called automatically before each API request
   when the token is within 30 s of expiry.
-- On 401 from the API, one refresh attempt is made before surfacing the error.
-- On refresh failure the controller transitions to `auth_status = 'needs_auth'`
-  and surfaces a flash message; it does not loop or hammer the token endpoint.
+- On 401 from the API, one refresh attempt is made on that poll.
+- If the token endpoint refuses the refresh (HTTP 400/401, e.g. a revoked
+  refresh token), or the API answers 401 again right after a successful
+  refresh, the controller enters `auth_status = 'needs_auth'`: `needs_auth` is
+  true in the snapshot, the Control Room panel shows NEEDS AUTH, a warning is
+  logged once, and Web API polling stops until a new login succeeds.  It does
+  not loop or hammer the token endpoint.
+- Other refresh failures (network errors, 5xx) set `refresh_failed` and are
+  retried at the normal poll cadence; a 429 from the token endpoint honors
+  `Retry-After` through the same backoff window as API requests.
 
 ---
 
 ## Redirect URI
 
-The loopback redirect URI is `http://127.0.0.1:<dynamic_port>/callback`.
-A random available port is selected at auth-start time.  The Spotify app
-dashboard must list `http://127.0.0.1` as an allowed redirect URI (wildcard
-port) — see `operations.md` for dashboard setup instructions.
+The loopback redirect URI is the configured `redirect_uri`, default
+`http://127.0.0.1:43879/callback`; the port is fixed, not chosen at runtime,
+and must match the Spotify app dashboard exactly — see `operations.md` for
+dashboard setup instructions.  If that port is already taken, login stops
+before opening the browser: the AUTH action returns "Spotify login failed:
+callback port N on HOST is already in use", `auth_status` becomes
+`auth_port_busy`, and the attempt can be retried once the port is free.
 
 `http://localhost` is **not used** (avoids DNS rebinding edge cases on some
 systems).  Wildcard redirect URIs are **not used**.

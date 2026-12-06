@@ -179,7 +179,10 @@ class TestTokenRefresh:
             with patch('urllib.request.urlopen', side_effect=urllib.error.HTTPError('', 400, 'Bad Request', {}, None)):
                 result = controller._refresh_access_token()
                 assert result is False
-                assert 'refresh_failed' in controller._auth_status
+                # rc.13: a refused refresh (400) is a dead login, not a
+                # transient failure (audit P2-2).
+                assert controller._auth_status == 'needs_auth'
+                assert controller._reauth_required is True
 
 
 class TestRefreshRemoteState:
@@ -316,7 +319,10 @@ class TestPollWorker:
             controller._token = {'access_token': 'test'}
             controller._token_expires_at = time.time() + 3600  # Not expired
 
-            with patch.object(controller, '_refresh_remote_state') as mock_refresh:
+            # Stub the /me lookup too: unstubbed it sent a real request to
+            # api.spotify.com (found 2026-12-05; conftest now blocks that).
+            with patch.object(controller, '_fetch_display_name'), \
+                    patch.object(controller, '_refresh_remote_state') as mock_refresh:
                 # Call should proceed without error
                 controller._poll_worker(do_queue=True, do_playlist_context=True)
                 mock_refresh.assert_called_once()

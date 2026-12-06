@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-06-05
+Last updated: 2026-12-05
 
 ## Subsystem Not Loading
 
@@ -17,15 +17,21 @@ Last updated: 2026-06-05
   MPRIS-compatible media player session.
 - On Windows, that means there is no single missing package to install and be
   done; the missing piece is a Windows media-session backend implementation.
-- For Windows today, prefer `[spotify.web_api]` if authenticated Spotify Web API
-  data satisfies the use case.
+- For Windows today, use `[spotify.web_api]`: without playerctl the Web API
+  poll fills title, artist, album, play state and progress (every
+  `poll_interval_s`, so position updates in steps).  Ads and gaps show no
+  title.
 
 ## Web API Auth Not Ready
 
 - Confirm `[spotify.web_api].enabled = true`.
 - Confirm `client_id` is set.
 - Confirm the configured redirect URI exactly matches the Spotify app settings.
-- Clear the token file and re-run auth if the cached token is stale or revoked.
+- Auth shows NEEDS AUTH after working before: the login was revoked or the
+  refresh token was refused.  Polling has stopped; log in again (Ctrl+Alt+S or
+  the Control Room AUTH button).
+- Auth shows AUTH PORT BUSY: another program holds the redirect URI's port
+  (default 43879).  Close it and log in again.
 
 ## No Track Metadata
 

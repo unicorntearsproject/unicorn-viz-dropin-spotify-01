@@ -6,7 +6,7 @@ playlist-awareness.
 """
 from __future__ import annotations
 
-__version__ = '1.0.0-rc.12'
+__version__ = '1.0.0-rc.13'
 
 import base64
 import hashlib
@@ -282,6 +282,12 @@ class SpotifyController:
         self._playlist_context: dict[str, Any] | None = None
         self._display_name: str = ''
         self._auth_thread: threading.Thread | None = None
+        # Revoked-login handling: a 401 earns one token refresh; a refresh the
+        # token endpoint rejects, or a 401 straight after a refresh, means the
+        # login is dead.  Polling then stops until a new login succeeds.
+        self._reauth_required: bool = False
+        self._api_unauthorized: bool = False
+        self._refreshed_after_401: bool = False
 
         if self._web_enabled and self._client_id:
             self._load_token_store()
@@ -344,6 +350,14 @@ class SpotifyController:
             self._update_local(dt)
         if self._web_enabled:
             self._update_web_api()
+            # Web-only mode: the Web API feeds the track fields (see
+            # _apply_web_playback), so the banner promotion that
+            # _update_local() performs for playerctl must run here instead.
+            if not self._local_enabled:
+                now = time.monotonic()
+                if self._banner_promote_at > 0.0 and now >= self._banner_promote_at:
+                    self._banner_exposed_change_counter = self._change_counter
+                    self._banner_promote_at = 0.0
 
     def _update_local(self, dt: float) -> None:
         """Refresh local MPRIS/playerctl metadata."""
@@ -379,6 +393,8 @@ class SpotifyController:
         When playerctl is NOT available (Windows), the web API is the primary
         track detector and polls on the regular poll_interval_s cadence.
         """
+        if self._reauth_required:
+            return                  # login revoked: no requests until re-auth
         now = time.monotonic()
 
         pending = False
@@ -569,6 +585,13 @@ class SpotifyController:
             return 'Spotify missing client ID'
         if self._auth_thread is not None and self._auth_thread.is_alive():
             return 'Spotify auth already in progress'
+        # Check the callback port here, on the caller's thread, so a busy port
+        # reaches the operator as this call's message instead of dying in the
+        # worker.  begin_auth() still handles the (unlikely) race on its own.
+        opened = self._open_callback_server()
+        if opened is None:
+            return f'Spotify login failed: {self._last_error}'
+        opened[0].server_close()
 
         def _worker() -> None:
             ok = self.begin_auth(timeout_s=timeout_s, open_browser=True)
@@ -591,11 +614,10 @@ class SpotifyController:
         if not auth_url:
             return False
 
-        parsed = urllib.parse.urlparse(self._redirect_uri)
-        host = parsed.hostname or '127.0.0.1'
-        port = int(parsed.port or 80)
-        path = parsed.path or '/callback'
-        server = _AuthCaptureServer((host, port))
+        opened = self._open_callback_server()
+        if opened is None:
+            return False
+        server, path = opened
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -624,6 +646,30 @@ class SpotifyController:
             self._auth_status = 'auth_code_missing'
             return False
         return self._exchange_code_for_token(code)
+
+    def _open_callback_server(self) -> tuple[_AuthCaptureServer, str] | None:
+        """Bind the loopback callback server for the configured redirect URI.
+
+        Returns the server and the callback path, or None when the port cannot
+        be bound; then ``auth_status`` is ``auth_port_busy`` and
+        ``last_error`` names the host and port for the operator.
+        """
+        parsed = urllib.parse.urlparse(self._redirect_uri)
+        host = parsed.hostname or '127.0.0.1'
+        port = int(parsed.port or 80)
+        path = parsed.path or '/callback'
+        try:
+            server = _AuthCaptureServer((host, port))
+        except OSError as exc:
+            self._auth_status = 'auth_port_busy'
+            self._last_error = f'callback port {port} on {host} is already in use'
+            log.warning(
+                'Spotify login: callback port %d on %s is already in use (%s); '
+                'close the program holding it and try again',
+                port, host, exc.strerror or exc,
+            )
+            return None
+        return server, path
 
     def build_auth_url(self) -> str | None:
         """Return the browser auth URL for Spotify PKCE auth."""
@@ -845,8 +891,10 @@ class SpotifyController:
     def _refresh_access_token(self) -> bool:
         refresh_token = str(self._token.get('refresh_token', '') or '').strip()
         if not refresh_token:
-            self._auth_status = 'needs_auth'
-            self._auth_ready = False
+            self._require_reauth('no refresh token stored')
+            return False
+        if time.time() < self._rate_limited_until:
+            self._last_error = 'token_refresh_skipped_rate_limited'
             return False
         data = urllib.parse.urlencode({
             'grant_type': 'refresh_token',
@@ -862,6 +910,18 @@ class SpotifyController:
         try:
             with urllib.request.urlopen(request, timeout=15.0) as response:  # nosec B310
                 payload = json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as exc:
+            # 400/401 from the token endpoint: the refresh token itself was
+            # refused (OAuth 2.0 invalid_grant / invalid_client), so retrying
+            # cannot help.  Anything else is treated as transient.
+            if exc.code in (400, 401):
+                self._require_reauth(f'token_refresh_rejected:{exc.code}')
+                return False
+            if exc.code == 429:
+                self._note_rate_limited(exc)
+            self._last_error = f'token_refresh_failed:{exc.code}'
+            self._auth_status = 'refresh_failed'
+            return False
         except Exception as exc:
             self._last_error = f'token_refresh_failed: {exc}'
             self._auth_status = 'refresh_failed'
@@ -887,6 +947,7 @@ class SpotifyController:
         }
         self._token_expires_at = float(self._token['expires_at'])
         self._auth_ready = True
+        self._reauth_required = False
         self._auth_status = 'ready'
         self._last_error = ''
         try:
@@ -918,6 +979,7 @@ class SpotifyController:
         request = urllib.request.Request(url, headers=headers, method='GET')
         try:
             with urllib.request.urlopen(request, timeout=self._http_timeout_s) as response:  # nosec B310
+                self._refreshed_after_401 = False
                 if response.status == 204:
                     self._rate_limit_streak = 0
                     return {}
@@ -926,28 +988,55 @@ class SpotifyController:
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 self._auth_status = 'token_expired'
+                self._api_unauthorized = True
             elif exc.code == 429:
-                # Honor Retry-After (Spotify Web API rule); exponential
-                # backoff capped at 120 s when the header is absent.
-                retry_after = 0.0
-                try:
-                    retry_after = float(
-                        (exc.headers.get('Retry-After', '') or '').strip() or 0.0
-                    )
-                except Exception:
-                    retry_after = 0.0
-                self._rate_limit_streak += 1
-                if retry_after <= 0.0:
-                    retry_after = min(120.0, 2.0 ** self._rate_limit_streak)
-                self._rate_limited_until = time.time() + retry_after
-                log.warning(
-                    'Spotify rate-limited (429) — backing off %.0fs', retry_after
-                )
+                self._note_rate_limited(exc)
             self._last_error = f'api_get_failed:{path}:{exc.code}'
             return None
         except Exception as exc:
             self._last_error = f'api_get_failed:{path}:{exc}'
             return None
+
+    def _note_rate_limited(self, exc: urllib.error.HTTPError) -> None:
+        """Start a 429 backoff window: honor Retry-After (Spotify Web API
+        rule), else back off exponentially, capped at 120 s."""
+        retry_after = 0.0
+        try:
+            retry_after = float(
+                (exc.headers.get('Retry-After', '') or '').strip() or 0.0
+            )
+        except Exception:
+            retry_after = 0.0
+        self._rate_limit_streak += 1
+        if retry_after <= 0.0:
+            retry_after = min(120.0, 2.0 ** self._rate_limit_streak)
+        self._rate_limited_until = time.time() + retry_after
+        log.warning(
+            'Spotify rate-limited (429) — backing off %.0fs', retry_after
+        )
+
+    def _require_reauth(self, reason: str) -> None:
+        """Enter the "needs login" state: polling stops until a login
+        succeeds (``_apply_token_payload`` clears it)."""
+        if not self._reauth_required:
+            log.warning(
+                'Spotify login expired or was revoked (%s); polling stopped. '
+                'Log in again with Ctrl+Alt+S or the Control Room AUTH button',
+                reason,
+            )
+        self._reauth_required = True
+        self._auth_ready = False
+        self._auth_status = 'needs_auth'
+        self._last_error = reason
+
+    def _handle_unauthorized(self) -> None:
+        """React to a 401 seen during this poll: refresh once, and give up
+        on the login if the refreshed token is refused too."""
+        if self._refreshed_after_401:
+            self._require_reauth('token_rejected_after_refresh')
+            return
+        if self._refresh_access_token():
+            self._refreshed_after_401 = True
 
     @staticmethod
     def _context_playlist_id(playback: dict[str, Any] | None) -> str:
@@ -1013,15 +1102,92 @@ class SpotifyController:
 
         with self._state_lock:
             self._playback = playback
+            if not self._local_enabled:
+                # Web-only (e.g. Windows): this payload is the only track
+                # source.  With playerctl active it stays context only.
+                self._apply_web_playback(playback, time.monotonic())
             if queue_items is not None:
                 self._queue = queue_items
             if isinstance(playlist_context_out, dict):
                 self._playlist_context = playlist_context_out
 
+    def _apply_web_playback(self, playback: dict[str, Any], now: float) -> None:
+        """Fill the now-playing fields from a ``GET /me/player`` payload.
+
+        Web-only mode only; caller holds ``_state_lock``.  Reads
+        ``is_playing``, ``progress_ms``, ``currently_playing_type`` and the
+        track's ``id``, ``name``, ``artists[].name``, ``album.name`` and
+        ``duration_ms``.  An empty payload (204: no active device) means
+        unavailable.  A null ``item`` or a non-track type (ad, episode,
+        unknown) clears title/artist without counting as a track change.
+        """
+        if not playback:
+            self._available = False
+            self._is_playing = False
+            self._status = 'stopped'
+            return
+        self._available = True
+        self._is_playing = bool(playback.get('is_playing', False))
+        self._status = 'playing' if self._is_playing else 'paused'
+
+        item = playback.get('item')
+        ptype = str(playback.get('currently_playing_type') or 'track')
+        if not isinstance(item, dict) or ptype != 'track':
+            if self._track_key(self._track_id, self._title, self._artist):
+                self._previous_track_id = self._track_id
+                self._previous_title = self._title
+                self._previous_artist = self._artist
+                self._previous_album = self._album
+            self._track_id = ''
+            self._title = ''
+            self._artist = ''
+            self._album = ''
+            self._duration_s = 0.0
+            self._position_s = 0.0
+            return
+
+        raw_id = str(item.get('id', '') or '').strip()
+        # Same canonical form playerctl ids reduce to (_canonical_track_id).
+        track_id = f'spotify:track:{raw_id}' if raw_id else ''
+        title = str(item.get('name', '') or '').strip()
+        artists = item.get('artists')
+        artist = ', '.join(
+            str(a.get('name', '') or '').strip()
+            for a in (artists if isinstance(artists, list) else [])
+            if isinstance(a, dict) and str(a.get('name', '') or '').strip()
+        )
+        album_obj = item.get('album')
+        album = (
+            str(album_obj.get('name', '') or '').strip()
+            if isinstance(album_obj, dict) else ''
+        )
+        self._duration_s = max(0.0, self._safe_float(item.get('duration_ms')) / 1000.0)
+        self._position_s = max(0.0, self._safe_float(playback.get('progress_ms')) / 1000.0)
+
+        old_key = self._track_key(self._track_id, self._title, self._artist)
+        new_key = self._track_key(track_id, title, artist)
+        if new_key and new_key != old_key:
+            if old_key:       # after an ad/gap, previous was set when it cleared
+                self._previous_track_id = self._track_id
+                self._previous_title = self._title
+                self._previous_artist = self._artist
+                self._previous_album = self._album
+            self._change_counter += 1
+            self._banner_promote_at = now + self._now_playing_banner_delay_s
+            self._track_started_t = now
+            log.info('Spotify track: %s - %s', artist or 'Unknown artist',
+                     title or 'Unknown title')
+        self._track_id = track_id
+        self._title = title
+        self._artist = artist
+        self._album = album
+
     def _poll_worker(self, *, do_queue: bool, do_playlist_context: bool) -> None:
         try:
             if not self._client_id:
                 self._auth_status = 'missing_client_id'
+                return
+            if self._reauth_required:
                 return
             if not self._auth_ready:
                 self._load_token_store()
@@ -1030,12 +1196,16 @@ class SpotifyController:
             if self._token_expired():
                 if not self._refresh_access_token():
                     return
+            self._api_unauthorized = False
             if not self._display_name:
                 self._fetch_display_name()
-            self._refresh_remote_state(
-                do_queue=do_queue,
-                do_playlist_context=do_playlist_context,
-            )
+            if not self._api_unauthorized:
+                self._refresh_remote_state(
+                    do_queue=do_queue,
+                    do_playlist_context=do_playlist_context,
+                )
+            if self._api_unauthorized:
+                self._handle_unauthorized()
         finally:
             with self._state_lock:
                 self._web_poll_inflight = False

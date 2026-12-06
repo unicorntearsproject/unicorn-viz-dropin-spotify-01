@@ -24,6 +24,34 @@ class MockApp:
         return self.subsystems.get(name)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Fail any test that reaches the real ``urlopen`` or browser.
+
+    The controller swallows request errors, so a test that forgot to stub
+    the HTTP layer used to talk to api.spotify.com unnoticed.  Tests that
+    patch ``urlopen`` themselves override this guard for their duration.
+    """
+    import urllib.error  # noqa: PLC0415
+    import urllib.request  # noqa: PLC0415
+    import webbrowser  # noqa: PLC0415
+
+    attempts: list[str] = []
+
+    def _blocked_urlopen(request: Any, *_a: Any, **_kw: Any) -> Any:
+        attempts.append(str(getattr(request, 'full_url', request)))
+        raise urllib.error.URLError('network blocked in tests')
+
+    def _blocked_browser(url: str, *_a: Any, **_kw: Any) -> bool:
+        attempts.append(f'browser:{url}')
+        return False
+
+    monkeypatch.setattr(urllib.request, 'urlopen', _blocked_urlopen)
+    monkeypatch.setattr(webbrowser, 'open', _blocked_browser)
+    yield
+    assert not attempts, f'test tried to reach the network: {attempts}'
+
+
 @pytest.fixture
 def mock_app() -> MockApp:
     """Provide a mock app instance."""
