@@ -1,9 +1,9 @@
 # spotify-01
 
 Owner: Drop-in Maintainers
-Version: 1.0.0-rc.13
+Version: 1.0.0-rc.14
 Status: active
-Last updated: 2026-12-05
+Last updated: 2026-12-06
 
 `spotify-01` is an optional runtime subsystem that combines local Spotify
 metadata polling with optional authenticated Spotify Web API context.
@@ -60,6 +60,7 @@ See `docs/troubleshooting.md`.
 
 ## Changelog
 
+- **1.0.0-rc.14** — Login no longer fails with `auth_path_mismatch` when the browser asks the callback server for something else first (for example `/favicon.ico`): only the configured callback path completes the login, anything else gets a 404 (audit 2026-11-27, rest of P2-3).
 - **1.0.0-rc.13** — A revoked login no longer fails every poll forever: one refresh is tried, then Auth shows **NEEDS AUTH** and polling stops until you log in again.  A busy callback port now ends login at once with "callback port N … is already in use" instead of dying silently.  Web-only mode (no `playerctl`, e.g. Windows) now fills title, artist (joined with ", "), album, play state and progress from the Web API poll, so the HUD, banner and lyrics get the track; ads and empty playback show no title.
 - **1.0.0-rc.12** — The **Web API client ID** row moves to the config editor's new **System** tab (off Performance).
 - **1.0.0-rc.11** — Everything training-related is gone: the **live corpus file** row and its `[spotify] live_corpus_file` key, the corpus writer (`record_live_corpus_snapshot`, retired since Auto VJ's sequence writer took over), its audio-feature extractor, and helpers left over from the July feature-map removal. Live training capture is Auto VJ's alone.

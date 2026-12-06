@@ -6,7 +6,7 @@ playlist-awareness.
 """
 from __future__ import annotations
 
-__version__ = '1.0.0-rc.13'
+__version__ = '1.0.0-rc.14'
 
 import base64
 import hashlib
@@ -47,6 +47,11 @@ class _AuthCaptureHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
+        expected = self.server.expected_path
+        if expected is not None and parsed.path != expected:
+            # A browser's own requests (/favicon.ico) must not end the login.
+            self.send_error(404)
+            return
         params = urllib.parse.parse_qs(parsed.query)
         self.server.auth_payload = {
             'path': parsed.path,
@@ -72,8 +77,11 @@ class _AuthCaptureHandler(BaseHTTPRequestHandler):
 class _AuthCaptureServer(ThreadingHTTPServer):
     """HTTP server wrapper that stores auth callback payload."""
 
-    def __init__(self, server_address: tuple[str, int]) -> None:
+    def __init__(
+        self, server_address: tuple[str, int], expected_path: str | None = None
+    ) -> None:
         super().__init__(server_address, _AuthCaptureHandler)
+        self.expected_path = expected_path
         self.auth_event = threading.Event()
         self.auth_payload: dict[str, str] = {}
 
@@ -659,7 +667,7 @@ class SpotifyController:
         port = int(parsed.port or 80)
         path = parsed.path or '/callback'
         try:
-            server = _AuthCaptureServer((host, port))
+            server = _AuthCaptureServer((host, port), path)
         except OSError as exc:
             self._auth_status = 'auth_port_busy'
             self._last_error = f'callback port {port} on {host} is already in use'
